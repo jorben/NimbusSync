@@ -651,6 +651,45 @@ public final class SQLiteStateStore: @unchecked Sendable {
         try withLock { try scalar("SELECT value FROM preferences WHERE key = '\(sql(key))' LIMIT 1") }
     }
 
+    private static let pendingFullCheckKey = "live_updates.pending_full_check"
+
+    /// Records that a full check is required to close a live-update gap (new subscription, a
+    /// possibly cut-off batch, or a broken connection). Survives app restarts and failed checks
+    /// until a check started after this point completes.
+    @discardableResult
+    public func recordPendingFullCheck(reason: String) throws -> String {
+        let token = UUID().uuidString.lowercased()
+        try withLock {
+            try execute("INSERT OR REPLACE INTO preferences (key, value, updated_at) VALUES ('\(Self.pendingFullCheckKey)', '\(sql("\(token)|\(reason)"))', unixepoch())")
+        }
+        return token
+    }
+
+    public func pendingFullCheck() throws -> (token: String, reason: String)? {
+        try withLock {
+            guard let value = try scalar("SELECT value FROM preferences WHERE key = '\(Self.pendingFullCheckKey)' LIMIT 1"),
+                  let separator = value.firstIndex(of: "|") else { return nil }
+            let token = String(value[..<separator])
+            let reason = String(value[value.index(after: separator)...])
+            guard !token.isEmpty, !reason.isEmpty else { return nil }
+            return (token, reason)
+        }
+    }
+
+    /// Clears the pending full-check marker once a check completes. When `matchingToken` is given,
+    /// only that marker is cleared, so a newer gap discovered while the check was running stays
+    /// recorded for the follow-up check.
+    public func clearPendingFullCheck(matchingToken: String? = nil) throws {
+        try withLock {
+            if let matchingToken {
+                let cleanToken = matchingToken.replacingOccurrences(of: "\u{0}", with: "")
+                try execute("DELETE FROM preferences WHERE key = '\(Self.pendingFullCheckKey)' AND SUBSTR(value, 1, \(cleanToken.count + 1)) = '\(sql(cleanToken))|'")
+            } else {
+                try execute("DELETE FROM preferences WHERE key = '\(Self.pendingFullCheckKey)'")
+            }
+        }
+    }
+
     public func insertItem(_ item: RemoteItem) throws {
         try withLock {
             try insertItemUnlocked(item)

@@ -88,6 +88,12 @@ private actor SSEStreamState {
         await channel.finish()
     }
 
+    private static func stamped(_ event: SSEEvent) -> SSEEvent {
+        var event = event
+        event.receivedAt = Date()
+        return event
+    }
+
     private func start() {
         let channel = self.channel
         task = Task {
@@ -118,9 +124,9 @@ private actor SSEStreamState {
                     // Raw bytes, not `bytes.lines`: that drops the empty lines that end each event.
                     var feeder = SSEByteFeeder()
                     for try await byte in bytes {
-                        for event in try feeder.append(byte) { await channel.yield(event) }
+                        for event in try feeder.append(byte) { await channel.yield(Self.stamped(event)) }
                     }
-                    for event in try feeder.finish() { await channel.yield(event) }
+                    for event in try feeder.finish() { await channel.yield(Self.stamped(event)) }
                     logger.info("sse.stream.ended endpoint=file/events lifetime_s=\(Int(Date().timeIntervalSince(startedAt)), privacy: .public)")
                     ActivityLog.shared.info("live-updates", "Live updates ended after \(Int(Date().timeIntervalSince(startedAt)))s")
                     await channel.finish()

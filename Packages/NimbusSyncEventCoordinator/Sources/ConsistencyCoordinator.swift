@@ -293,9 +293,16 @@ public final class CloudreveReconciliationService: @unchecked Sendable {
         else { self.session = URLSession(configuration: .ephemeral, delegate: EventRedirectPolicy(), delegateQueue: nil) }
     }
 
-    public func reconcile(descriptor: DomainDescriptor, reason: String = "unspecified") async throws {
+    /// Returns whether this check closed any live-update gap recorded before it started. A check
+    /// resumed from a saved cursor, or one whose deletion detection was skipped or stopped,
+    /// completes without that proof and leaves the gap marker for a fresh check.
+    @discardableResult
+    public func reconcile(descriptor: DomainDescriptor, reason: String = "unspecified") async throws -> Bool {
         let correlationID = UUID().uuidString.lowercased()
         logger.info("reconcile.started id=\(correlationID, privacy: .public) domain=\(descriptor.identifier, privacy: .public) reason=\(reason, privacy: .public)")
+        // Capture any gap marker already recorded before listing begins; a newer gap discovered
+        // during this scan gets its own token and must stay recorded for a follow-up check.
+        let pendingFullCheckToken = (try? store.pendingFullCheck())?.token
         let activeRun = try store.activeReconcileRuns().first(where: { $0.scope == descriptor.currentRootURI })
         let runID = activeRun?.id ?? UUID()
         var savedCursor = activeRun?.cursor.flatMap { try? JSONDecoder().decode(ReconcileCursor.self, from: Data($0.utf8)) }
@@ -310,6 +317,7 @@ public final class CloudreveReconciliationService: @unchecked Sendable {
         // leave deletion for the next fresh generation instead of risking a
         // tombstone for an item that was already seen in the earlier prefix.
         var deletionSafe = savedCursor == nil
+        var deletionDetectionIncomplete = false
         if activeRun == nil {
             try store.startReconcile(runID: runID, scope: descriptor.currentRootURI, generation: UInt64(Date().timeIntervalSince1970), phase: "prepared", cursor: nil)
         } else {
@@ -594,6 +602,7 @@ public final class CloudreveReconciliationService: @unchecked Sendable {
             // every change since the scan started; otherwise deletion waits for the next check.
             let deletionProofCompacted = try store.syncState().minSequence > scanStartSequence
             if deletionProofCompacted {
+                deletionDetectionIncomplete = true
                 logger.info("reconcile.deletions.skipped id=\(correlationID, privacy: .public) reason=journal_compacted")
                 ActivityLog.shared.info("sync", "Full check skipped deletion detection · reason=journal_compacted")
             }
@@ -611,6 +620,7 @@ public final class CloudreveReconciliationService: @unchecked Sendable {
                       item.remoteID == identity.remoteID,
                       !item.tombstone else { continue }
                 guard let changed = try changedAfterScanStart(identity.itemIdentifier) else {
+                    deletionDetectionIncomplete = true
                     logger.info("reconcile.deletions.stopped id=\(correlationID, privacy: .public) reason=journal_compacted")
                     ActivityLog.shared.info("sync", "Full check stopped deletion detection · reason=journal_compacted")
                     break
@@ -622,11 +632,22 @@ public final class CloudreveReconciliationService: @unchecked Sendable {
             }
         }
         try store.updateReconcile(runID: runID, phase: "completed", cursor: nil, state: "completed")
+        // Only a scan from the root with complete deletion detection proves the gap closed. Without
+        // trash support deletion detection never runs, so a fresh scan is all a check can do.
+        let closedGap = deletionSafe && (!descriptor.capabilitySnapshot.canTrash || !deletionDetectionIncomplete)
+        if let pendingFullCheckToken {
+            if closedGap {
+                try? store.clearPendingFullCheck(matchingToken: pendingFullCheckToken)
+            } else {
+                ActivityLog.shared.info("sync", "Full check could not prove every change since the gap; another check will follow")
+            }
+        }
         try? store.compactJournal()
         try? store.compactTransferState()
         try store.updateSyncState(reconcileAt: Date(), reconcileStatus: "completed")
         logger.info("reconcile.completed id=\(correlationID, privacy: .public) domain=\(descriptor.identifier, privacy: .public)")
         ActivityLog.shared.info("sync", "Full check completed")
+        return closedGap
         } catch {
             var persistedCursor: String?
             if let latestCursor, let data = try? Self.encodeCursor(latestCursor) {
@@ -1046,7 +1067,9 @@ public struct DomainConsistencyProjection: Sendable {
 /// Production wiring for one Domain's live event path. It deliberately keeps
 /// reconciliation as a persisted request until the full normal/trash scan
 /// worker is available. A resumed subscription keeps a Domain that already finished a check
-/// current: the server replays what this client ID missed.
+/// current: the server replays what this client ID missed. A flush the server may have cut off,
+/// or a connection that broke, records a gap that a full check closes once live updates settle
+/// (see `FullCheckPolicy`).
 public actor DomainEventRuntime: EventSupervisorDelegate {
     private let store: SQLiteStateStore
     private let registry: SQLiteStateStore?
@@ -1060,17 +1083,50 @@ public actor DomainEventRuntime: EventSupervisorDelegate {
     private var streamRestartRequired = false
     private let onRootChanged: (@Sendable (String) async -> Void)?
     private let onConnectionStateChanged: (@Sendable (ConnectionState) async -> Void)?
-    /// One full check at a time; requests while one runs are dropped, not queued.
+    /// One full check at a time; a newer gap discovered while one runs queues one follow-up
+    /// check rather than being dropped.
     private var fullCheckInFlight = false
+    /// Kept so an event pipeline rebuilt after a root move talks to the server the same way.
+    private let session: URLSession?
+    private let credentialRefresh: CredentialRefreshService?
+    private var pendingFollowUpCheckReason: String?
     /// A Domain that never finished a check retries that first check once per app session.
     private var initialCheckAttempted = false
+    /// The first gap check of an app session skips the cooldown; later ones wait for it.
+    private var gapCheckAttemptedThisSession = false
     /// Events received since `resumed`, until the first keep-alive ends the replay.
     private var replay: (count: Int, itemCount: Int)?
+    /// Events of the current server flush, which arrive back to back, and when the last one came
+    /// off the wire. Reset with each connection.
+    private var burst = 0
+    private var lastEventReceivedAt: Date?
+    /// When the stream last showed activity worth waiting out, on this Mac's clock: a
+    /// subscription reply (the server sends its replay about 5 seconds later) or a processed
+    /// change. Gap checks wait until this is `gapCheckQuietPeriod` old.
+    private var lastActivityAt: Date?
+    private let gapCheckQuietPeriod: TimeInterval
+    private var gapCheckWaiter: Task<Void, Never>?
+    /// The waiting gap check already shows the Domain as checking; restored if it does not start.
+    private var gapCheckAnnounced = false
+    /// The server confirmed the current connection, so changes may have been in flight when it
+    /// broke.
+    private var connectionConfirmed = false
     /// Replaced by a newer runtime for the same Domain (for example after the server folder was
     /// renamed or moved). The newer runtime owns the connection and its status from then on.
     private var retired = false
 
-    public init?(descriptor: DomainDescriptor, store: SQLiteStateStore, registry: SQLiteStateStore? = nil, vault: CredentialVault, onRootChanged: (@Sendable (String) async -> Void)? = nil, onConnectionStateChanged: (@Sendable (ConnectionState) async -> Void)? = nil) {
+    public init?(
+        descriptor: DomainDescriptor,
+        store: SQLiteStateStore,
+        registry: SQLiteStateStore? = nil,
+        vault: CredentialVault,
+        session: URLSession? = nil,
+        credentialRefresh: CredentialRefreshService? = nil,
+        workingSetSignaller: WorkingSetSignaller? = nil,
+        gapCheckQuietPeriod: TimeInterval = FullCheckPolicy.gapCheckQuietPeriod,
+        onRootChanged: (@Sendable (String) async -> Void)? = nil,
+        onConnectionStateChanged: (@Sendable (ConnectionState) async -> Void)? = nil
+    ) {
         guard let origin = URL(string: descriptor.scope.origin) else { return nil }
         self.store = store
         self.registry = registry
@@ -1079,17 +1135,26 @@ public actor DomainEventRuntime: EventSupervisorDelegate {
         self.onRootChanged = onRootChanged
         self.onConnectionStateChanged = onConnectionStateChanged
         self.vault = vault
-        let enricher = CloudreveEventEnricher(origin: origin, rootURI: descriptor.currentRootURI, rootRemoteID: descriptor.rootRemoteID, store: store, vault: vault, credentialReference: descriptor.secretReference, capabilitySnapshot: descriptor.capabilitySnapshot)
-        self.reconciler = CloudreveReconciliationService(origin: origin, store: store, registry: registry, vault: vault, credentialReference: descriptor.secretReference)
-        let domain = NSFileProviderDomain(identifier: NSFileProviderDomainIdentifier(descriptor.identifier), displayName: descriptor.displayName)
-        let signaller = FileProviderWorkingSetSignaller(domain: domain)
+        self.session = session
+        self.credentialRefresh = credentialRefresh
+        self.gapCheckQuietPeriod = gapCheckQuietPeriod
+        let enricher = CloudreveEventEnricher(origin: origin, rootURI: descriptor.currentRootURI, rootRemoteID: descriptor.rootRemoteID, store: store, vault: vault, credentialReference: descriptor.secretReference, capabilitySnapshot: descriptor.capabilitySnapshot, session: session, credentialRefresh: credentialRefresh)
+        self.reconciler = CloudreveReconciliationService(origin: origin, store: store, registry: registry, vault: vault, credentialReference: descriptor.secretReference, session: session, credentialRefresh: credentialRefresh)
+        let signaller: WorkingSetSignaller
+        if let workingSetSignaller {
+            signaller = workingSetSignaller
+        } else {
+            let domain = NSFileProviderDomain(identifier: NSFileProviderDomainIdentifier(descriptor.identifier), displayName: descriptor.displayName)
+            signaller = FileProviderWorkingSetSignaller(domain: domain)
+        }
         let drainer = SignalOutboxDrainer(store: store, signaller: signaller)
         self.outboxDrainer = drainer
         self.pipeline = EventNormalizationPipeline(scopeGuard: EventScopeGuard(rootRemoteID: descriptor.rootRemoteID, rootURI: descriptor.currentRootURI), enricher: enricher, writer: EventJournalWriter(store: store, outboxDrainer: drainer))
     }
 
     public func handle(hint: RemoteEventHint) async {
-        countReplayedEvent()
+        defer { lastActivityAt = Date() }
+        noteEventArrival(at: hint.receivedAt ?? Date())
         switch await pipeline.consume(hint) {
         case .applied, .unchanged:
             try? store.updateSyncState(eventAt: Date(), reconcileStatus: "event_active")
@@ -1110,17 +1175,44 @@ public actor DomainEventRuntime: EventSupervisorDelegate {
     // MARK: - Deciding on full checks
 
     public func subscriptionConfirmed(resumed: Bool) async {
+        connectionConfirmed = true
+        replay = nil
+        burst = 0
+        lastEventReceivedAt = nil
+        // The replay follows this reply; a gap check must not start before it has landed.
+        lastActivityAt = Date()
         recoverAbandonedCheck()
         let hasCompletedCheck = hasCompletedFullCheck()
-        if let reason = FullCheckPolicy.reasonAfterSubscription(resumed: resumed, hasCompletedCheck: hasCompletedCheck, initialCheckAttemptedThisSession: initialCheckAttempted) {
+        let hasOpenGap = ((try? store.pendingFullCheck()) ?? nil) != nil
+        let decision = FullCheckPolicy.afterSubscription(resumed: resumed, hasCompletedCheck: hasCompletedCheck, initialCheckAttemptedThisSession: initialCheckAttempted, hasOpenGap: hasOpenGap)
+        switch decision {
+        case let .checkNow(reason, recordsGap):
             if !hasCompletedCheck { initialCheckAttempted = true }
-            ActivityLog.shared.info("live-updates", resumed ? "Live updates resumed" : "New live-update subscription; changes made meanwhile may be missing")
-            startFullCheck(reason: reason)
-            return
+            if recordsGap { _ = try? store.recordPendingFullCheck(reason: reason) }
+            ActivityLog.shared.info("live-updates", resumed ? "Live updates resumed; this domain has not finished a full check yet" : "New live-update subscription; changes made meanwhile may be missing")
+            startFullCheck(reason: reason, queueIfInFlight: true)
+        case .checkWhenQuiet:
+            ActivityLog.shared.info("live-updates", "Live updates resumed; some changes may have been missed earlier, so everything is checked once updates settle")
+            announceGapCheckIfItWillRun()
+            scheduleGapCheckWhenQuiet()
+        case .trustReplay:
+            ActivityLog.shared.info("live-updates", "Live updates resumed; applying changes made meanwhile")
+            // Only a trusted replay is counted: a check that runs anyway covers whatever it
+            // replays, and a Domain without a finished check has no item count to compare with.
+            replay = (0, (try? store.remoteItemCount()) ?? 0)
+            promoteAfterResume(hasCompletedCheck: hasCompletedCheck)
         }
-        ActivityLog.shared.info("live-updates", "Live updates resumed; applying changes made meanwhile")
-        replay = (0, (try? store.remoteItemCount()) ?? 0)
-        promoteAfterResume(hasCompletedCheck: hasCompletedCheck)
+    }
+
+    public func streamEnded(_ end: EventStreamEnd) async {
+        let wasConfirmed = connectionConfirmed
+        connectionConfirmed = false
+        replay = nil
+        guard end == .failed, wasConfirmed, !retired else { return }
+        // The server keeps writing to a connection it has not yet noticed is dead; those changes
+        // are never replayed.
+        ActivityLog.shared.warning("live-updates", "Live updates dropped unexpectedly; changes sent at that moment may be lost, so everything is checked after reconnecting")
+        _ = try? store.recordPendingFullCheck(reason: "connection_lost")
     }
 
     public func keepAliveReceived() async {
@@ -1131,12 +1223,124 @@ public actor DomainEventRuntime: EventSupervisorDelegate {
         ActivityLog.shared.warning("live-updates", "Ignored a live update this version does not understand")
     }
 
-    /// Starts the background fallback check when it is due. Only while connected, so a Mac
-    /// without network does not spend its attempt on a check that cannot succeed.
+    /// Counts the change into its server flush and the replay, and records a gap when either
+    /// may have lost changes.
+    private func noteEventArrival(at receivedAt: Date) {
+        let continuesBurst = lastEventReceivedAt.map { abs(receivedAt.timeIntervalSince($0)) < FullCheckPolicy.burstGap } ?? false
+        lastEventReceivedAt = receivedAt
+        burst = continuesBurst ? burst + 1 : 1
+        if burst == FullCheckPolicy.truncatedBurstThreshold {
+            ActivityLog.shared.info("live-updates", "\(burst) changes arrived at once, the most the server delivers in one batch; later ones may have been dropped, so everything is checked once updates settle")
+            recordGap(reason: "batch_truncated")
+        }
+        guard var current = replay else { return }
+        current.count += 1
+        if FullCheckPolicy.replayCalledForFullCheck(replayedEvents: current.count, itemCount: current.itemCount) {
+            replay = nil
+            ActivityLog.shared.info("live-updates", "More changes replayed than the domain has items; checking everything instead")
+            recordGap(reason: "replay_exceeds_items")
+        } else {
+            replay = current
+        }
+    }
+
+    private func recordGap(reason: String) {
+        _ = try? store.recordPendingFullCheck(reason: reason)
+        scheduleGapCheckWhenQuiet()
+    }
+
+    private func isQuiet(now: Date) -> Bool {
+        lastActivityAt.map { now.timeIntervalSince($0) >= gapCheckQuietPeriod } ?? true
+    }
+
+    /// Whether an automatic gap check may start now, as far as the cooldown is concerned. The
+    /// first one of an app session does not wait for it.
+    private func gapCheckCooldownAllows(now: Date, requireCooldown: Bool) -> Bool {
+        let lastAttempt = (try? store.lastFullCheckAttemptAt()) ?? nil
+        if FullCheckPolicy.isGapCheckCooldownOver(lastAttempt: lastAttempt, now: now) { return true }
+        return !requireCooldown && !gapCheckAttemptedThisSession
+    }
+
+    /// Shows the Domain as checking while a gap check that will start waits for the replay, so
+    /// the status does not sit on "paused" or "unavailable" in the meantime.
+    private func announceGapCheckIfItWillRun() {
+        guard !retired, !fullCheckInFlight, connectionState == .subscribed,
+              let status = try? store.domain(identifier: domainIdentifier)?.status,
+              Self.statusesResumeMayReplace.contains(status),
+              gapCheckCooldownAllows(now: Date(), requireCooldown: false) else { return }
+        gapCheckAnnounced = true
+        writeDomainStatus(.reconciling)
+    }
+
+    /// The status a Domain shows when no check is running.
+    private func settledStatus() -> DomainStatus {
+        let hasPendingCheck = ((try? store.pendingFullCheck()) ?? nil) != nil
+        guard hasCompletedFullCheck(), !hasPendingCheck else {
+            // Without one finished check (or with a gap check still unfinished) there is nothing
+            // current to show; report the gap honestly until a check succeeds.
+            return .eventDegraded
+        }
+        return (try? store.hasDirtyWork()) == true ? .syncing : .healthy
+    }
+
+    private func scheduleGapCheckWhenQuiet() {
+        guard gapCheckWaiter == nil, !retired else { return }
+        gapCheckWaiter = Task { await self.startGapCheckWhenQuiet() }
+    }
+
+    private func startGapCheckWhenQuiet() async {
+        while !Task.isCancelled, !isQuiet(now: Date()) {
+            let quietFor = lastActivityAt.map { Date().timeIntervalSince($0) } ?? gapCheckQuietPeriod
+            try? await Task.sleep(for: .seconds(max(0.01, gapCheckQuietPeriod - quietFor)))
+        }
+        gapCheckWaiter = nil
+        let announced = gapCheckAnnounced
+        gapCheckAnnounced = false
+        guard !Task.isCancelled else { return }
+        let started = startOpenGapCheck(now: Date(), requireCooldown: false)
+        // The check did not start (the gap closed meanwhile, or the connection or status
+        // changed): take back the "checking" status this wait put up.
+        if announced, !started, !fullCheckInFlight, !retired,
+           (try? store.domain(identifier: domainIdentifier)?.status) == .reconciling {
+            writeDomainStatus(settledStatus())
+        }
+    }
+
+    /// Starts the check for the recorded gap, if any. While a check runs it queues one follow-up
+    /// instead; that check may have started before the gap opened.
+    @discardableResult
+    private func startOpenGapCheck(now: Date, requireCooldown: Bool) -> Bool {
+        guard !retired, connectionState == .subscribed,
+              let gap = (try? store.pendingFullCheck()) ?? nil,
+              let status = try? store.domain(identifier: domainIdentifier)?.status,
+              Self.statusesResumeMayReplace.contains(status) else { return false }
+        if fullCheckInFlight {
+            pendingFollowUpCheckReason = gap.reason
+            return true
+        }
+        if !gapCheckCooldownAllows(now: now, requireCooldown: requireCooldown) {
+            if !requireCooldown {
+                ActivityLog.shared.info("live-updates", "A full check ran moments ago; the next one follows within \(Int(FullCheckPolicy.gapCheckCooldown / 60)) min")
+            }
+            return false
+        }
+        gapCheckAttemptedThisSession = true
+        startFullCheck(reason: gap.reason)
+        return true
+    }
+
+    /// Starts an open gap's check once its cooldown has passed, or else the background fallback
+    /// check when it is due. Only while connected, so a Mac without network does not spend its
+    /// attempt on a check that cannot succeed.
     @discardableResult
     public func startFallbackCheckIfDue(interval: TimeInterval, now: Date = Date()) -> Bool {
         guard connectionState == .subscribed, !fullCheckInFlight else { return false }
         recoverAbandonedCheck(now: now)
+        if ((try? store.pendingFullCheck()) ?? nil) != nil {
+            // Changes are still coming in; the check waits until they settle.
+            guard isQuiet(now: now) else { return false }
+            if startOpenGapCheck(now: now, requireCooldown: true) { return true }
+        }
         let lastAttempt = (try? store.lastFullCheckAttemptAt()) ?? nil
         guard FullCheckPolicy.isFallbackDue(lastAttempt: lastAttempt, interval: interval, now: now) else { return false }
         startFullCheck(reason: "scheduled")
@@ -1154,21 +1358,13 @@ public actor DomainEventRuntime: EventSupervisorDelegate {
     public func isRunningFullCheck() -> Bool { fullCheckInFlight }
 
     /// Runs off the event path, so the stream keeps draining while the server is listed.
-    private func startFullCheck(reason: String) {
-        guard !fullCheckInFlight else { return }
-        Task { await self.reconcile(reason: reason) }
-    }
-
-    private func countReplayedEvent() {
-        guard var current = replay else { return }
-        current.count += 1
-        if FullCheckPolicy.replayCalledForFullCheck(replayedEvents: current.count, itemCount: current.itemCount) {
-            replay = nil
-            ActivityLog.shared.info("live-updates", "More changes replayed than the domain has items; checking everything instead")
-            startFullCheck(reason: "replay_exceeds_items")
-        } else {
-            replay = current
+    private func startFullCheck(reason: String, queueIfInFlight: Bool = false) {
+        if fullCheckInFlight {
+            if queueIfInFlight { pendingFollowUpCheckReason = reason }
+            return
         }
+        fullCheckInFlight = true
+        Task { await self.runFullCheckLoop(initialReason: reason) }
     }
 
     /// Cleans up after a check whose process died: its run stays "active" with frozen numbers
@@ -1184,17 +1380,12 @@ public actor DomainEventRuntime: EventSupervisorDelegate {
         }
         let stuckChecking = (try? store.domain(identifier: domainIdentifier)?.status) == .reconciling
             || (try? registry?.domain(identifier: domainIdentifier)?.status) == .reconciling
-        guard stuckChecking, (try? store.hasLiveReconcileRun(silentFor: DomainCheckProgress.staleAfter, now: now)) == false else {
+        // A gap check waiting for the replay shows "checking" on purpose.
+        guard stuckChecking, !gapCheckAnnounced,
+              (try? store.hasLiveReconcileRun(silentFor: DomainCheckProgress.staleAfter, now: now)) == false else {
             return abandoned > 0
         }
-        if hasCompletedFullCheck() {
-            let next: DomainStatus = (try? store.hasDirtyWork()) == true ? .syncing : .healthy
-            writeDomainStatus(next)
-        } else {
-            // Without one finished check there is nothing current to show; report the gap
-            // honestly until the first check succeeds.
-            writeDomainStatus(.eventDegraded)
-        }
+        writeDomainStatus(settledStatus())
         return true
     }
 
@@ -1228,6 +1419,8 @@ public actor DomainEventRuntime: EventSupervisorDelegate {
     /// over the newer runtime's live connection.
     public func retire() {
         retired = true
+        gapCheckWaiter?.cancel()
+        gapCheckWaiter = nil
     }
 
     public func markEventDegraded() async {
@@ -1252,34 +1445,61 @@ public actor DomainEventRuntime: EventSupervisorDelegate {
         try? store.updateSyncState(reconcileStatus: "auth_expired")
     }
 
-    /// A full check. Ignored while another one runs.
+    /// A full check. A check requested directly while another runs is ignored; gap checks use
+    /// `startFullCheck(..., queueIfInFlight: true)` to schedule one follow-up run instead.
     public func reconcile(reason: String) async {
         guard !fullCheckInFlight else { return }
         fullCheckInFlight = true
-        defer { fullCheckInFlight = false }
-        await performFullCheck(reason: reason)
+        await runFullCheckLoop(initialReason: reason)
     }
 
-    private func performFullCheck(reason: String) async {
+    private enum FullCheckOutcome { case completed, failed, stopped }
+
+    private func runFullCheckLoop(initialReason: String) async {
+        defer {
+            pendingFollowUpCheckReason = nil
+            fullCheckInFlight = false
+        }
+        var nextReason: String? = initialReason
+        var isFirstCheck = true
+        while let currentReason = nextReason {
+            pendingFollowUpCheckReason = nil
+            let outcome = await performFullCheck(reason: currentReason, mayRetryUnclosedGap: isFirstCheck)
+            isFirstCheck = false
+            guard outcome == .completed, !retired else {
+                // A failed check leaves its gap marker to the cooldown retry instead of listing the
+                // server again at once; a stopped check needs the user first.
+                break
+            }
+            nextReason = pendingFollowUpCheckReason
+        }
+    }
+
+    private func performFullCheck(reason: String, mayRetryUnclosedGap: Bool) async -> FullCheckOutcome {
         if !retired { writeDomainStatus(.reconciling) }
         try? store.updateSyncState(reconcileStatus: "requested:\(reason)")
         do {
             guard let descriptor = try store.domain(identifier: domainIdentifier), let scope = try? RemoteScope(origin: descriptor.origin, accountID: descriptor.accountID, rootURI: descriptor.rootURI) else { throw CoreFailure(code: .unknownOutcome, retryable: true) }
             var model = DomainDescriptor(identifier: descriptor.identifier, displayName: descriptor.displayName, scope: scope, rootRemoteID: descriptor.rootRemoteID, accountID: descriptor.accountID, secretReference: descriptor.secretReference, capabilitySnapshot: descriptor.capabilitySnapshot, iconURL: descriptor.iconURL)
             model.status = .reconciling
-            try await reconciler.reconcile(descriptor: model, reason: reason)
+            let closedGap = try await reconciler.reconcile(descriptor: model, reason: reason)
+            // A check resumed from a saved position, or one that skipped deletion detection, does
+            // not prove the gap closed. One fresh check follows at once, before the status settles.
+            if !closedGap, mayRetryUnclosedGap, pendingFollowUpCheckReason == nil, let pending = (try? store.pendingFullCheck()) ?? nil {
+                pendingFollowUpCheckReason = pending.reason
+            }
             guard await outboxDrainer.drain() else {
                 markCheckFailed()
-                return
+                return .failed
             }
             let updated: StoredDomain?
             do { updated = try store.domain(identifier: domainIdentifier) } catch {
                 markCheckFailed()
-                return
+                return .failed
             }
             guard let updated else {
                 markCheckFailed()
-                return
+                return .failed
             }
             if updated.rootURI != currentRootURI {
                 currentRootURI = updated.rootURI
@@ -1287,9 +1507,9 @@ public actor DomainEventRuntime: EventSupervisorDelegate {
                 if let updatedScope {
                     guard let updatedOrigin = URL(string: updated.origin) else {
                         markCheckFailed()
-                        return
+                        return .failed
                     }
-                    let enricher = CloudreveEventEnricher(origin: updatedOrigin, rootURI: updatedScope.rootURI, rootRemoteID: updated.rootRemoteID, store: store, vault: vault, credentialReference: updated.secretReference, capabilitySnapshot: updated.capabilitySnapshot)
+                    let enricher = CloudreveEventEnricher(origin: updatedOrigin, rootURI: updatedScope.rootURI, rootRemoteID: updated.rootRemoteID, store: store, vault: vault, credentialReference: updated.secretReference, capabilitySnapshot: updated.capabilitySnapshot, session: session, credentialRefresh: credentialRefresh)
                     pipeline = EventNormalizationPipeline(scopeGuard: EventScopeGuard(rootRemoteID: updated.rootRemoteID, rootURI: updatedScope.rootURI), enricher: enricher, writer: EventJournalWriter(store: store, outboxDrainer: outboxDrainer))
                     streamRestartRequired = true
                     await onRootChanged?(updatedScope.rootURI)
@@ -1297,8 +1517,15 @@ public actor DomainEventRuntime: EventSupervisorDelegate {
             }
             guard let hasDirtyWork = try? store.hasDirtyWork() else {
                 markCheckFailed()
-                return
+                return .failed
             }
+            // A follow-up queued for a gap this check has since closed (or for a first check this
+            // one completed) has nothing left to do.
+            if pendingFollowUpCheckReason != nil, case .some(.none) = try? store.pendingFullCheck(), hasCompletedFullCheck() {
+                pendingFollowUpCheckReason = nil
+                ActivityLog.shared.info("sync", "The full check closed every recorded gap; the queued follow-up is not needed")
+            }
+            if pendingFollowUpCheckReason != nil && !retired { return .completed }
             let checkedStatus: DomainStatus = hasDirtyWork ? .syncing : .healthy
             let nextStatus: DomainStatus
             if connectionState == .subscribed {
@@ -1308,31 +1535,39 @@ public actor DomainEventRuntime: EventSupervisorDelegate {
                 // is the newer runtime's to say. Only settle a status that is still waiting
                 // on this check.
                 guard let current = try? store.domain(identifier: domainIdentifier)?.status,
-                      Self.statusesRetiredCheckMayReplace.contains(current) else { return }
+                      Self.statusesRetiredCheckMayReplace.contains(current) else { return .completed }
                 nextStatus = checkedStatus
             } else {
                 nextStatus = .eventDegraded
             }
             writeDomainStatus(nextStatus)
+            return .completed
         } catch let failure as CoreFailure {
             if failure.code == .scopeConflict {
                 writeDomainStatus(.scopeConflict)
-                return
+                return .stopped
+            }
+            if failure.code == .rootUnavailable {
+                writeDomainStatus(.rootUnavailable)
+                return .stopped
             }
             if failure.code == .authentication {
                 await markAuthenticationExpired()
-                return
+                return .stopped
             }
             try? store.updateSyncState(reconcileStatus: "error:\(failure.code.rawValue)")
             markCheckFailed()
+            return .failed
         } catch {
             try? store.updateSyncState(reconcileStatus: "error")
             markCheckFailed()
+            return .failed
         }
     }
 
     public func setConnectionState(_ state: ConnectionState) async {
         await publishConnectionState(state)
+        if state != .subscribed { replay = nil }
         // An expired sign-in is the account's, not the connection's, so it still counts.
         if retired && state != .authExpired { return }
         switch state {
